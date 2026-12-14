@@ -9,15 +9,36 @@ import {
   Param,
   Patch,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common'
-import crypto from 'node:crypto'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { RolesGuard } from '../auth/roles.guard'
 import { Roles } from '../auth/roles.decorator'
 import { CurrentUser } from '../auth/current-user.decorator'
 import { SupabaseService } from '../auth/supabase.service'
 import type { AuthenticatedActor } from '../auth/auth.types'
+import {
+  computeRequestHash,
+  extractIdempotencyKey,
+  throwMappedRpcError,
+} from '../common/rpc-helpers'
+
+function mapLiveSession(s: any) {
+  return {
+    id: s.id,
+    tableId: s.table_id,
+    reservationId: s.reservation_id ?? null,
+    sessionType: s.session_type,
+    guestsCount: s.guests_count ?? null,
+    startedAt: s.started_at,
+    expectedDurationMinutes: s.expected_duration_minutes,
+    estimatedEndAt: s.estimated_end_at,
+    endedAt: s.ended_at ?? null,
+    closeReason: s.close_reason ?? null,
+    notes: s.notes ?? null,
+  }
+}
 
 @Controller('tables')
 @UseGuards(SupabaseAuthGuard)
@@ -35,7 +56,7 @@ export class TablesController {
       throw new InternalServerErrorException(error.message)
     }
 
-    const [{ data: resData }, { data: sessData }] = await Promise.all([
+    const [{ data: resData, error: resErr }, { data: sessData, error: sessErr }] = await Promise.all([
       this.supabase.adminClient
         .from('reservations')
         .select('id, status, reservation_tables(table_id)')
@@ -46,21 +67,19 @@ export class TablesController {
         .is('ended_at', null),
     ])
 
-    const openSessionByTable = new Map<string, any>()
-    for (const s of sessData || []) {
-      openSessionByTable.set(s.table_id, {
-        id: s.id,
-        tableId: s.table_id,
-        sessionType: s.session_type,
-        serverName: s.server_name,
-        partySize: s.party_size,
-        startedAt: s.started_at,
-        estimatedEndAt: s.estimated_end_at,
-        reservationId: s.reservation_id,
-      })
+    if (resErr) {
+      throw new InternalServerErrorException(`Error al consultar reservas activas: ${resErr.message}`)
+    }
+    if (sessErr) {
+      throw new InternalServerErrorException(`Error al consultar sesiones activas: ${sessErr.message}`)
     }
 
-    const enriched = (tablesData || []).map((t: any) => {
+    const openSessionByTable = new Map<string, ReturnType<typeof mapLiveSession>>()
+    for (const s of sessData || []) {
+      openSessionByTable.set(s.table_id, mapLiveSession(s))
+    }
+
+    return (tablesData || []).map((t: any) => {
       const count = (resData || []).filter((r: any) =>
         r.reservation_tables?.some((rt: { table_id: string }) => rt.table_id === t.id),
       ).length
@@ -82,8 +101,6 @@ export class TablesController {
         upcomingReservationsCount: count,
       }
     })
-
-    return enriched
   }
 
   @Post()
@@ -92,52 +109,61 @@ export class TablesController {
   async createTable(
     @CurrentUser() user: AuthenticatedActor,
     @Body() body: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+    @Headers('x-idempotency-key') xIdempotencyKey?: string,
   ) {
-    const tableNum = parseInt(body.number, 10)
+    const tableNum = parseInt(body?.number, 10)
     if (isNaN(tableNum) || tableNum <= 0) {
       throw new BadRequestException('El número de mesa debe ser un entero positivo mayor a cero.')
     }
-    const cap = parseInt(body.capacity, 10)
-    if (isNaN(cap) || cap < 1 || cap > 20) {
-      throw new BadRequestException('La capacidad de la mesa debe estar entre 1 y 20 personas.')
+    const cap = parseInt(body?.capacity, 10)
+    if (isNaN(cap) || cap < 1 || cap > 30) {
+      throw new BadRequestException('La cantidad de personas debe ser un número entre 1 y 30.')
     }
-    const maxCap = body.maxCapacity ? parseInt(body.maxCapacity, 10) : cap
-    const sector = String(body.sector || 'Principal').trim()
-    const shape = body.shape || (cap <= 2 ? 'round' : cap <= 4 ? 'square' : 'rectangle')
-    const reason = String(body.reason || 'Alta de nueva mesa en plano del salón').trim()
+    const maxCap = body?.maxCapacity ? Math.max(cap, parseInt(body.maxCapacity, 10) || cap) : cap
+    const sector = (body?.sector && typeof body.sector === 'string' && body.sector.trim().length > 0)
+      ? body.sector.trim()
+      : 'Salón Principal'
+    const shape = (body?.shape === 'round' || body?.shape === 'square' || body?.shape === 'rectangle')
+      ? body.shape
+      : (cap <= 2 ? 'round' : cap <= 4 ? 'square' : 'rectangle')
+    const reason = String(body?.reason || 'Alta de nueva mesa en plano del salón').trim()
+
+    const p_idempotency_key = extractIdempotencyKey(idempotencyKey, xIdempotencyKey)
+    const p_request_hash = computeRequestHash({
+      op: 'create_table',
+      number: tableNum,
+      sector,
+      capacity: cap,
+      maxCapacity: maxCap,
+      shape,
+      reason,
+    })
 
     const { data: txData, error: txError } = await this.supabase.adminClient.rpc(
       'create_table_tx',
       {
         p_number: tableNum,
+        p_sector: sector,
         p_capacity: cap,
         p_max_capacity: maxCap,
-        p_sector: sector,
         p_shape: shape,
         p_reason: reason,
         p_actor_id: user.id,
+        p_idempotency_key,
+        p_request_hash,
       },
     )
 
     if (txError) {
-      const { data, error } = await this.supabase.adminClient
-        .from('tables')
-        .insert({
-          number: tableNum,
-          capacity: cap,
-          max_capacity: maxCap,
-          sector,
-          shape,
-          status: 'available',
-          is_active: true,
-        })
-        .select()
-        .single()
-      if (error) throw new BadRequestException(error.message)
-      return data
+      throwMappedRpcError(txError)
     }
 
-    return txData
+    return {
+      ...txData,
+      upcomingReservationsCount: 0,
+      activeSession: null,
+    }
   }
 
   @Post('initialize-floorplan')
@@ -149,12 +175,12 @@ export class TablesController {
     @Headers('idempotency-key') idempotencyKey?: string,
     @Headers('x-idempotency-key') xIdempotencyKey?: string,
   ) {
-    const rawTables = Array.isArray(body.tables) ? body.tables : []
+    const rawTables = Array.isArray(body?.tables) ? body.tables : []
     if (rawTables.length === 0) {
       throw new BadRequestException('Debe ingresar al menos una mesa para configurar el plano.')
     }
-    const reason = String(body.reason || 'Configuración inicial del plano del salón').trim()
-    const wipeExisting = Boolean(body.wipeExisting)
+    const reason = String(body?.reason || 'Configuración inicial del plano del salón').trim()
+    const wipeExisting = Boolean(body?.wipeExisting)
 
     const numbersSeen = new Set<number>()
     const sanitizedTables: Array<{
@@ -198,15 +224,13 @@ export class TablesController {
       })
     }
 
-    const rawKey = (idempotencyKey || xIdempotencyKey || '').trim()
-    const p_idempotency_key = rawKey.length >= 8 && rawKey.length <= 128
-      ? rawKey
-      : `sofia-init-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`
-
-    const p_request_hash = crypto
-      .createHash('sha256')
-      .update(JSON.stringify({ op: 'initialize_floor_plan', tables: sanitizedTables, wipe: wipeExisting, reason }))
-      .digest('hex')
+    const p_idempotency_key = extractIdempotencyKey(idempotencyKey, xIdempotencyKey)
+    const p_request_hash = computeRequestHash({
+      op: 'initialize_floor_plan',
+      tables: sanitizedTables,
+      wipe: wipeExisting,
+      reason,
+    })
 
     const { error: txError } = await this.supabase.adminClient.rpc(
       'initialize_floor_plan_tx',
@@ -221,7 +245,7 @@ export class TablesController {
     )
 
     if (txError) {
-      throw new BadRequestException(txError.message)
+      throwMappedRpcError(txError)
     }
 
     const [{ data: freshTables, error: tFetchErr }, { data: openSess }] = await Promise.all([
@@ -233,20 +257,9 @@ export class TablesController {
       throw new InternalServerErrorException(`Plano guardado, pero falló la lectura de mesas: ${tFetchErr.message}`)
     }
 
-    const sessMap = new Map<string, any>()
+    const sessMap = new Map<string, ReturnType<typeof mapLiveSession>>()
     for (const s of openSess || []) {
-      sessMap.set(s.table_id, {
-        id: s.id,
-        tableId: s.table_id,
-        sessionType: s.session_type,
-        guestsCount: s.guests_count,
-        startedAt: s.started_at,
-        expectedDurationMinutes: s.expected_duration_minutes,
-        estimatedEndAt: s.estimated_end_at,
-        endedAt: s.ended_at,
-        closeReason: s.close_reason,
-        notes: s.notes,
-      })
+      sessMap.set(s.table_id, mapLiveSession(s))
     }
 
     const formatted = (freshTables || []).map((r: any) => {
@@ -274,15 +287,58 @@ export class TablesController {
   }
 
   @Get(':id/check-capacity')
-  async checkCapacity(@Param('id') id: string) {
-    const { data, error } = await this.supabase.adminClient.rpc(
-      'check_table_capacity_change',
-      { p_table_id: id },
-    )
-    if (error) {
-      return { allowed: true, warning: null }
+  async checkCapacity(@Param('id') id: string, @Query('capacity') capacityParam?: string) {
+    const newCap = parseInt(capacityParam || '', 10)
+    if (isNaN(newCap) || newCap < 1) {
+      throw new BadRequestException('Parámetro capacity inválido.')
     }
-    return data
+
+    const [{ data: resData, error: qErr }, { data: openSess, error: sErr }] = await Promise.all([
+      this.supabase.adminClient
+        .from('reservations')
+        .select('id, customer_name, guests_count, status, reservation_tables(table_id, table:tables(id, capacity))')
+        .in('status', ['confirmed', 'seated']),
+      this.supabase.adminClient
+        .from('table_sessions')
+        .select('id, guests_count, session_type')
+        .eq('table_id', id)
+        .is('ended_at', null)
+        .eq('session_type', 'walk_in')
+        .maybeSingle(),
+    ])
+
+    if (qErr || sErr) {
+      throw new InternalServerErrorException(`Error al consultar base de datos: ${qErr?.message || sErr?.message}`)
+    }
+
+    const relevant = (resData || []).filter((r: any) =>
+      (r.reservation_tables || []).some((rt: any) => rt.table_id === id),
+    )
+
+    const affected: any[] = []
+    let hardBlocked = false
+    for (const r of relevant) {
+      const newSum = (r.reservation_tables || []).reduce((acc: number, rt: any) => {
+        const tblCap = rt.table_id === id ? newCap : (rt.table?.capacity ?? 0)
+        return acc + tblCap
+      }, 0)
+      if (newSum < r.guests_count) {
+        hardBlocked = true
+        affected.push({ ...r, newCombinedCapacity: newSum })
+      } else if (r.guests_count > newCap && (r.reservation_tables || []).length === 1) {
+        affected.push(r)
+      }
+    }
+
+    const openSessionConflict = Boolean(openSess && openSess.guests_count && newCap < openSess.guests_count)
+    if (openSessionConflict) hardBlocked = true
+
+    return {
+      hasConflict: affected.length > 0 || openSessionConflict,
+      hardBlocked,
+      openSessionConflict,
+      affectedReservations: affected,
+    }
   }
 
   @Patch(':id/capacity')
@@ -290,24 +346,44 @@ export class TablesController {
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedActor,
     @Body() body: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+    @Headers('x-idempotency-key') xIdempotencyKey?: string,
   ) {
-    const capacity = parseInt(body.capacity, 10)
-    const maxCapacity = body.maxCapacity ? parseInt(body.maxCapacity, 10) : capacity
-    const reason = String(body.reason || 'Actualización de capacidad de mesa').trim()
+    const newCapacity = parseInt(body?.capacity, 10)
+    if (isNaN(newCapacity) || newCapacity < 1 || newCapacity > 30) {
+      throw new BadRequestException('La capacidad debe ser un número entre 1 y 30.')
+    }
+
+    const reason = typeof body?.reason === 'string' ? body.reason.trim() : ''
+    if (reason.length < 5) {
+      throw new BadRequestException('Se requiere indicar un motivo detallado (mínimo 5 caracteres).')
+    }
+
+    const force = Boolean(body?.force)
+    const p_idempotency_key = extractIdempotencyKey(idempotencyKey, xIdempotencyKey)
+    const p_request_hash = computeRequestHash({
+      op: 'change_table_capacity',
+      id,
+      capacity: newCapacity,
+      reason,
+      force,
+    })
 
     const { data: txData, error: txError } = await this.supabase.adminClient.rpc(
-      'update_table_capacity_tx',
+      'change_table_capacity_tx',
       {
         p_table_id: id,
-        p_new_capacity: capacity,
-        p_new_max_capacity: maxCapacity,
+        p_new_capacity: newCapacity,
         p_reason: reason,
+        p_force: force,
         p_actor_id: user.id,
+        p_idempotency_key,
+        p_request_hash,
       },
     )
 
     if (txError) {
-      throw new BadRequestException(txError.message)
+      throwMappedRpcError(txError)
     }
 
     return txData
@@ -315,14 +391,29 @@ export class TablesController {
 
   @Get(':id/check-deactivation')
   async checkDeactivation(@Param('id') id: string) {
-    const { data, error } = await this.supabase.adminClient.rpc(
-      'check_table_deactivation',
-      { p_table_id: id },
-    )
-    if (error) {
-      return { allowed: true, warning: null }
+    const [{ data: resData, error: qErr }, { data: openSess, error: sErr }] = await Promise.all([
+      this.supabase.adminClient
+        .from('reservations')
+        .select('id, customer_name, guests_count, start_time, status, reservation_tables!inner(table_id)')
+        .eq('reservation_tables.table_id', id)
+        .in('status', ['confirmed', 'seated']),
+      this.supabase.adminClient
+        .from('table_sessions')
+        .select('id, session_type, started_at')
+        .eq('table_id', id)
+        .is('ended_at', null),
+    ])
+
+    if (qErr || sErr) {
+      throw new InternalServerErrorException(`Error en base de datos: ${qErr?.message || sErr?.message}`)
     }
-    return data
+
+    return {
+      hasFutureReservations: (resData || []).length > 0,
+      hasOpenSessions: (openSess || []).length > 0,
+      openSessionsCount: (openSess || []).length,
+      affectedReservations: resData || [],
+    }
   }
 
   @Patch(':id/status')
@@ -330,22 +421,41 @@ export class TablesController {
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedActor,
     @Body() body: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+    @Headers('x-idempotency-key') xIdempotencyKey?: string,
   ) {
-    const { status, isActive, reason = 'Cambio de estado o disponibilidad de mesa' } = body
+    const status = body?.status
+    if (!['available', 'out_of_service'].includes(status)) {
+      throw new BadRequestException('Estado de mesa no válido; solo admite available u out_of_service.')
+    }
+    const reason = typeof body?.reason === 'string' ? body.reason.trim() : ''
+    if (status === 'out_of_service' && reason.length < 5) {
+      throw new BadRequestException('Para desactivar una mesa es obligatorio indicar motivo (mínimo 5 caracteres).')
+    }
+
+    const cleanReason = reason || 'Actualización de estado operativo de mesa'
+    const p_idempotency_key = extractIdempotencyKey(idempotencyKey, xIdempotencyKey)
+    const p_request_hash = computeRequestHash({
+      op: 'set_table_status',
+      id,
+      status,
+      reason: cleanReason,
+    })
 
     const { data: txData, error: txError } = await this.supabase.adminClient.rpc(
       'set_table_status_tx',
       {
         p_table_id: id,
-        p_status: status || null,
-        p_is_active: typeof isActive === 'boolean' ? isActive : null,
-        p_reason: String(reason).trim(),
+        p_status: status,
+        p_reason: cleanReason,
         p_actor_id: user.id,
+        p_idempotency_key,
+        p_request_hash,
       },
     )
 
     if (txError) {
-      throw new BadRequestException(txError.message)
+      throwMappedRpcError(txError)
     }
 
     return txData
@@ -356,24 +466,50 @@ export class TablesController {
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedActor,
     @Body() body: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+    @Headers('x-idempotency-key') xIdempotencyKey?: string,
   ) {
-    const { partySize, serverName, notes, durationMinutes, reason = 'Asignación espontánea walk-in' } = body
+    const rawGuests = body?.guestsCount ?? body?.partySize
+    const guests = rawGuests !== undefined && rawGuests !== null && rawGuests !== ''
+      ? parseInt(rawGuests, 10)
+      : null
+    if (guests !== null && (isNaN(guests) || guests < 1 || guests > 50)) {
+      throw new BadRequestException('La cantidad de comensales debe ser entre 1 y 50.')
+    }
+
+    const rawDur = body?.expectedDurationMinutes ?? body?.durationMinutes
+    const expDur = rawDur !== undefined && rawDur !== null && rawDur !== ''
+      ? parseInt(rawDur, 10)
+      : null
+    if (expDur !== null && (isNaN(expDur) || expDur < 15 || expDur > 480)) {
+      throw new BadRequestException('La duración estimada debe estar entre 15 y 480 minutos.')
+    }
+
+    const cleanNotes = body?.notes ? String(body.notes).trim() : null
+    const p_idempotency_key = extractIdempotencyKey(idempotencyKey, xIdempotencyKey)
+    const p_request_hash = computeRequestHash({
+      op: 'open_walk_in_session',
+      id,
+      guestsCount: guests,
+      expectedDurationMinutes: expDur,
+      notes: cleanNotes,
+    })
 
     const { data: txData, error: txError } = await this.supabase.adminClient.rpc(
-      'assign_walk_in_tx',
+      'open_walk_in_session_tx',
       {
         p_table_id: id,
-        p_party_size: parseInt(partySize, 10),
-        p_server_name: serverName ? String(serverName).trim() : null,
-        p_notes: notes ? String(notes).trim() : null,
-        p_duration_minutes: durationMinutes ? parseInt(durationMinutes, 10) : null,
-        p_reason: String(reason).trim(),
+        p_guests_count: guests,
+        p_expected_duration_minutes: expDur,
+        p_notes: cleanNotes,
         p_actor_id: user.id,
+        p_idempotency_key,
+        p_request_hash,
       },
     )
 
     if (txError) {
-      throw new BadRequestException(txError.message)
+      throwMappedRpcError(txError)
     }
 
     return txData
@@ -384,20 +520,34 @@ export class TablesController {
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedActor,
     @Body() body: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+    @Headers('x-idempotency-key') xIdempotencyKey?: string,
   ) {
-    const { reason = 'Liberación operativa de mesa' } = body || {}
+    const reason = typeof body?.reason === 'string' ? body.reason.trim() : ''
+    if (reason.length < 5) {
+      throw new BadRequestException('Debe indicar motivo operativo para liberar la mesa (mínimo 5 caracteres).')
+    }
+
+    const p_idempotency_key = extractIdempotencyKey(idempotencyKey, xIdempotencyKey)
+    const p_request_hash = computeRequestHash({
+      op: 'release_table_operational',
+      id,
+      reason,
+    })
 
     const { data: txData, error: txError } = await this.supabase.adminClient.rpc(
       'release_table_operational_tx',
       {
         p_table_id: id,
-        p_reason: String(reason).trim(),
+        p_reason: reason,
         p_actor_id: user.id,
+        p_idempotency_key,
+        p_request_hash,
       },
     )
 
     if (txError) {
-      throw new BadRequestException(txError.message)
+      throwMappedRpcError(txError)
     }
 
     return txData
@@ -410,23 +560,41 @@ export class TablesController {
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedActor,
     @Body() body: any,
+    @Query('reason') queryReason?: string,
+    @Headers('idempotency-key') idempotencyKey?: string,
+    @Headers('x-idempotency-key') xIdempotencyKey?: string,
   ) {
-    const { reason = 'Eliminación de mesa del plano' } = body || {}
+    const rawReason = body?.reason ?? queryReason
+    const reason = (typeof rawReason === 'string' && rawReason.trim().length >= 5)
+      ? rawReason.trim()
+      : 'Eliminación manual de mesa sin historial operativo'
+
+    const p_idempotency_key = extractIdempotencyKey(idempotencyKey, xIdempotencyKey)
+    const p_request_hash = computeRequestHash({
+      op: 'delete_virgin_table',
+      id,
+      reason,
+    })
 
     const { data: txData, error: txError } = await this.supabase.adminClient.rpc(
-      'delete_table_tx',
+      'delete_virgin_table_tx',
       {
         p_table_id: id,
-        p_reason: String(reason).trim(),
+        p_reason: reason,
         p_actor_id: user.id,
+        p_idempotency_key,
+        p_request_hash,
       },
     )
 
     if (txError) {
-      throw new BadRequestException(txError.message)
+      throwMappedRpcError(txError)
     }
 
-    return txData
+    return {
+      message: `Mesa ${txData?.number ?? ''} eliminada correctamente.`,
+      ...(txData || {}),
+    }
   }
 }
 
@@ -440,21 +608,37 @@ export class TableSessionsController {
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedActor,
     @Body() body: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+    @Headers('x-idempotency-key') xIdempotencyKey?: string,
   ) {
-    const { additionalMinutes, reason = 'Extensión de sesión de mesa' } = body
+    const extra = parseInt(body?.extraMinutes ?? body?.additionalMinutes, 10)
+    if (isNaN(extra) || extra < 5 || extra > 240) {
+      throw new BadRequestException('La extensión debe ser entre 5 y 240 minutos.')
+    }
+    const reason = String(body?.reason || 'Extensión de tiempo de estadía').trim()
+
+    const p_idempotency_key = extractIdempotencyKey(idempotencyKey, xIdempotencyKey)
+    const p_request_hash = computeRequestHash({
+      op: 'extend_table_session',
+      id,
+      extraMinutes: extra,
+      reason,
+    })
 
     const { data: txData, error: txError } = await this.supabase.adminClient.rpc(
       'extend_table_session_tx',
       {
         p_session_id: id,
-        p_additional_minutes: parseInt(additionalMinutes, 10),
-        p_reason: String(reason).trim(),
+        p_extra_minutes: extra,
+        p_reason: reason,
         p_actor_id: user.id,
+        p_idempotency_key,
+        p_request_hash,
       },
     )
 
     if (txError) {
-      throw new BadRequestException(txError.message)
+      throwMappedRpcError(txError)
     }
 
     return txData
@@ -465,20 +649,30 @@ export class TableSessionsController {
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedActor,
     @Body() body: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+    @Headers('x-idempotency-key') xIdempotencyKey?: string,
   ) {
-    const { reason = 'Cierre de sesión de mesa' } = body || {}
+    const cleanNotes = body?.notes ? String(body.notes).trim() : null
+    const p_idempotency_key = extractIdempotencyKey(idempotencyKey, xIdempotencyKey)
+    const p_request_hash = computeRequestHash({
+      op: 'close_walk_in_session',
+      id,
+      notes: cleanNotes,
+    })
 
     const { data: txData, error: txError } = await this.supabase.adminClient.rpc(
-      'close_table_session_tx',
+      'close_walk_in_session_tx',
       {
         p_session_id: id,
-        p_reason: String(reason).trim(),
+        p_notes: cleanNotes,
         p_actor_id: user.id,
+        p_idempotency_key,
+        p_request_hash,
       },
     )
 
     if (txError) {
-      throw new BadRequestException(txError.message)
+      throwMappedRpcError(txError)
     }
 
     return txData

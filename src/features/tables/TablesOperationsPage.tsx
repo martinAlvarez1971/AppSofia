@@ -20,13 +20,15 @@ import {
 } from 'lucide-react'
 import { useAuth } from '../auth/auth.context'
 import { tablesApi, TablesApiError } from './tables.api'
-import type {
-  Table,
-  Reservation,
-  OperationalSettings,
-  CreateReservationPayload,
-  CreateTablePayload,
-  InitializeFloorPlanPayload,
+import {
+  formatReservationTimeDisplay,
+  getEarliestConfirmedReservation,
+  type Table,
+  type Reservation,
+  type OperationalSettings,
+  type CreateReservationPayload,
+  type CreateTablePayload,
+  type InitializeFloorPlanPayload,
 } from './tables.types'
 import { LoadingState, Notice } from '../../components/PageState'
 import { SmartMetricsBar } from './components/SmartMetricsBar'
@@ -839,11 +841,7 @@ export function TablesOperationsPage() {
           {displayedTables.map((table) => {
             const isOutOfService = table.status === 'out_of_service'
             const isOccupied = table.status === 'occupied'
-            const linkedRes = reservations.find(
-              (r) =>
-                r.status === 'confirmed' &&
-                (r.tableId === table.id || (r.tableIds && r.tableIds.includes(table.id)))
-            )
+            const linkedRes = getEarliestConfirmedReservation(reservations, table.id)
             const isReserved = !isOccupied && (table.status === 'reserved' || Boolean(linkedRes))
             const linkedCount = linkedRes?.tableIds?.length || (linkedRes?.tableNumbers?.length ?? 1)
             const linkedNums = linkedRes?.tableNumbers || (linkedRes ? [linkedRes.tableNumber] : [table.number])
@@ -1035,6 +1033,8 @@ export function TablesOperationsPage() {
         <CreateReservationModal
           initialTables={reservationModalInitialTables}
           allTables={tables}
+          existingReservations={reservations}
+          bufferMinutes={operationalSettings.reservationBufferMinutes}
           initialGuestsCount={reservationModalInitialGuests}
           defaultDurationMinutes={operationalSettings.defaultReservationDurationMinutes}
           onClose={() => setIsReservationModalOpen(false)}
@@ -1803,7 +1803,7 @@ export function TablesOperationsPage() {
                     <td className="py-3">{res.guestsCount} personas</td>
                     <td className="py-3">
                       <span className="flex items-center gap-1 font-mono text-[#405047]">
-                        <Clock size={12} /> {res.time}
+                        <Clock size={12} /> {formatReservationTimeDisplay(res)}
                       </span>
                     </td>
                     <td className="py-3">

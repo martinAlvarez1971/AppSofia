@@ -15,6 +15,7 @@ import {
   Timer,
 } from 'lucide-react'
 import type { Table, Reservation } from '../tables.types'
+import { formatReservationTimeDisplay, getEarliestConfirmedReservation } from '../tables.types'
 
 interface TableDetailDrawerProps {
   table: Table | null
@@ -78,7 +79,7 @@ export function TableDetailDrawer({
     (r) => r.tableId === table.id || (r.tableIds && r.tableIds.includes(table.id))
   )
 
-  const confirmedReservation = tableReservations.find((r) => r.status === 'confirmed')
+  const confirmedReservation = getEarliestConfirmedReservation(tableReservations, table.id)
   const seatedReservation = tableReservations.find(
     (r) => r.status === 'seated' && (!activeSession?.reservationId || r.id === activeSession.reservationId)
   )
@@ -172,8 +173,10 @@ export function TableDetailDrawer({
                     <span>Fin estimado:</span>
                     <span className="font-mono font-semibold">
                       {new Date(activeSession.estimatedEndAt).toLocaleTimeString('es-AR', {
+                        timeZone: 'America/Argentina/Buenos_Aires',
                         hour: '2-digit',
                         minute: '2-digit',
+                        hour12: false,
                       })}{' '}
                       ({activeSession.expectedDurationMinutes}m)
                     </span>
@@ -348,7 +351,7 @@ export function TableDetailDrawer({
                     <div className="flex items-center justify-between">
                       <strong className="text-[#1b2925]">{res.customerName}</strong>
                       <span className="text-[11px] font-mono text-[#1f5a49] font-bold">
-                        {res.time}
+                        {formatReservationTimeDisplay(res)}
                       </span>
                     </div>
 

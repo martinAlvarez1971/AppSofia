@@ -104,17 +104,29 @@ export function AuthProvider({ children }: PropsWithChildren) {
       }
       queueMicrotask(() => void sync(next))
     })
-    void client.auth.getSession().then(({ data, error }) => {
-      if (!mounted || receivedEvent) return
-      if (error) setStatus('error')
-      else {
-        if (!data.session) {
-          setPasswordRecovery(false)
-          setPasswordRecoveryMarker(false)
+    void client.auth
+      .getSession()
+      .then(({ data, error }) => {
+        if (!mounted || receivedEvent) return
+        if (error) {
+          const msg = `${error.name ?? ''} ${error.message ?? ''}`.toLowerCase()
+          if (msg.includes('fetch') || msg.includes('network')) {
+            setStatus('ready')
+          } else {
+            setStatus('error')
+          }
+        } else {
+          if (!data.session) {
+            setPasswordRecovery(false)
+            setPasswordRecoveryMarker(false)
+          }
+          void sync(data.session)
         }
-        void sync(data.session)
-      }
-    })
+      })
+      .catch(() => {
+        if (!mounted || receivedEvent) return
+        setStatus('ready')
+      })
     return () => {
       mounted = false
       revision += 1
@@ -133,16 +145,23 @@ export function AuthProvider({ children }: PropsWithChildren) {
       enterDemoMode('super_admin')
       return null
     }
-    const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password })
-    if (!error) {
-      setPasswordRecovery(false)
-      setPasswordRecoveryMarker(false)
-      return null
+    try {
+      const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password })
+      if (!error) {
+        setPasswordRecovery(false)
+        setPasswordRecoveryMarker(false)
+        return null
+      }
+      const text = `${error.name ?? ''} ${error.code ?? ''} ${error.message}`.toLowerCase()
+      if (text.includes('invalid')) return 'El correo o la contraseña no son correctos.'
+      if (text.includes('not_confirmed')) return 'El correo todavía no fue confirmado. Contactá al administrador.'
+      if (text.includes('fetch') || text.includes('network') || text.includes('retryable')) {
+        return 'No se pudo conectar con Supabase (error de red o DNS: el dominio del proyecto no resuelve). Verificá que el proyecto no esté pausado/eliminado y revisá VITE_SUPABASE_URL.'
+      }
+      return 'No se pudo iniciar sesión. Revisá tus datos e intentá nuevamente.'
+    } catch {
+      return 'No se pudo conectar con Supabase (error de red o DNS). Verificá tu conexión y el estado del proyecto en Supabase.'
     }
-    const text = `${error.code ?? ''} ${error.message}`.toLowerCase()
-    if (text.includes('invalid')) return 'El correo o la contraseña no son correctos.'
-    if (text.includes('not_confirmed')) return 'El correo todavía no fue confirmado. Contactá al administrador.'
-    return 'No se pudo iniciar sesión. Revisá tus datos e intentá nuevamente.'
   }, [enterDemoMode])
 
   const signOut = useCallback(async () => {

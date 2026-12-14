@@ -12,6 +12,7 @@ import {
   Link2,
 } from 'lucide-react'
 import type { Table, Reservation } from '../tables.types'
+import { formatReservationTimeDisplay, getEarliestConfirmedReservation } from '../tables.types'
 
 interface SmartFloorPlanProps {
   tables: Table[]
@@ -246,11 +247,7 @@ export function SmartFloorPlan({
                     const elapsedMin = getElapsedMinutes(table.activeSession?.startedAt || table.occupiedSince)
                     const remainingMin = getRemainingMinutes(table.activeSession?.estimatedEndAt)
 
-                    const confirmedReservation = reservations.find(
-                      (r) =>
-                        r.status === 'confirmed' &&
-                        (r.tableId === table.id || (r.tableIds && r.tableIds.includes(table.id)))
-                    )
+                    const confirmedReservation = getEarliestConfirmedReservation(reservations, table.id)
                     const seatedReservation = reservations.find(
                       (r) =>
                         r.status === 'seated' &&
@@ -460,9 +457,9 @@ export function SmartFloorPlan({
                           ) : isReserved && confirmedReservation ? (
                             <span
                               className="text-[9.5px] font-bold text-white bg-black/35 px-1.5 py-0.5 rounded truncate block shadow-2xs"
-                              title={`${confirmedReservation.customerName} (${confirmedReservation.guestsCount} pax) - ${confirmedReservation.time}`}
+                              title={`${confirmedReservation.customerName} (${confirmedReservation.guestsCount} pax) - ${formatReservationTimeDisplay(confirmedReservation)}`}
                             >
-                              {confirmedReservation.customerName} · {confirmedReservation.time}
+                              {confirmedReservation.customerName} · {formatReservationTimeDisplay(confirmedReservation)}
                             </span>
                           ) : table.upcomingReservationsCount > 0 ? (
                             <span className="text-[10px] text-[#78350f] bg-white/90 px-1.5 py-0.5 rounded font-mono shadow-2xs">

@@ -1,5 +1,6 @@
 import dotenv from 'dotenv';
 dotenv.config();
+dotenv.config({ path: '.env.local' });
 import express, { type Request, type Response, type NextFunction } from 'express';
 import crypto from 'node:crypto';
 import path from 'path';
@@ -246,11 +247,37 @@ let demoTableSessionsStore: TableSessionSummary[] = [
   },
 ];
 
+function makeDemoReservationIso(daysOffset: number, hourArt: number, minuteArt: number): {
+  startTime: string;
+  endTime: string;
+  time: string;
+} {
+  const nowBa = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  nowBa.setUTCDate(nowBa.getUTCDate() + daysOffset);
+  const y = nowBa.getUTCFullYear();
+  const m = String(nowBa.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(nowBa.getUTCDate()).padStart(2, '0');
+  const hh = String(hourArt).padStart(2, '0');
+  const mm = String(minuteArt).padStart(2, '0');
+  const start = new Date(`${y}-${m}-${d}T${hh}:${mm}:00-03:00`);
+  const end = new Date(start.getTime() + 120 * 60 * 1000);
+  return {
+    startTime: start.toISOString(),
+    endTime: end.toISOString(),
+    time: `${hh}:${mm}`,
+  };
+}
+
+const demoT1 = makeDemoReservationIso(0, 21, 0);
+const demoT2 = makeDemoReservationIso(1, 13, 30);
+const demoT3 = makeDemoReservationIso(0, 21, 30);
+const demoT4 = makeDemoReservationIso(0, 22, 0);
+
 let demoReservationsStore: Reservation[] = [
-  { id: 'res-101', tableId: 'tbl-1', tableNumber: 1, customerName: 'Familia Pérez', guestsCount: 4, time: 'Hoy 21:00 hs', status: 'confirmed', notes: 'Mesa junto al ventanal', tableIds: ['tbl-1'], tableNumbers: [1] },
-  { id: 'res-102', tableId: 'tbl-1', tableNumber: 1, customerName: 'Almuerzo Ejecutivo López', guestsCount: 4, time: 'Mañana 13:30 hs', status: 'confirmed', notes: 'Menú degustación', tableIds: ['tbl-1'], tableNumbers: [1] },
-  { id: 'res-103', tableId: 'tbl-2', tableNumber: 2, customerName: 'Dr. Roberto Gómez', guestsCount: 2, time: 'Hoy 21:30 hs', status: 'confirmed', notes: 'Aniversario', tableIds: ['tbl-2'], tableNumbers: [2] },
-  { id: 'res-104', tableId: 'tbl-4', tableNumber: 4, customerName: 'Cena Empresa TechNova', guestsCount: 4, time: 'Hoy 22:00 hs', status: 'confirmed', notes: 'Requieren factura A', tableIds: ['tbl-4'], tableNumbers: [4] },
+  { id: 'res-101', tableId: 'tbl-1', tableNumber: 1, customerName: 'Familia Pérez', guestsCount: 4, time: demoT1.time, startTime: demoT1.startTime, endTime: demoT1.endTime, durationMinutes: 120, status: 'confirmed', notes: 'Mesa junto al ventanal', tableIds: ['tbl-1'], tableNumbers: [1] },
+  { id: 'res-102', tableId: 'tbl-1', tableNumber: 1, customerName: 'Almuerzo Ejecutivo López', guestsCount: 4, time: demoT2.time, startTime: demoT2.startTime, endTime: demoT2.endTime, durationMinutes: 120, status: 'confirmed', notes: 'Menú degustación', tableIds: ['tbl-1'], tableNumbers: [1] },
+  { id: 'res-103', tableId: 'tbl-2', tableNumber: 2, customerName: 'Dr. Roberto Gómez', guestsCount: 2, time: demoT3.time, startTime: demoT3.startTime, endTime: demoT3.endTime, durationMinutes: 120, status: 'confirmed', notes: 'Aniversario', tableIds: ['tbl-2'], tableNumbers: [2] },
+  { id: 'res-104', tableId: 'tbl-4', tableNumber: 4, customerName: 'Cena Empresa TechNova', guestsCount: 4, time: demoT4.time, startTime: demoT4.startTime, endTime: demoT4.endTime, durationMinutes: 120, status: 'confirmed', notes: 'Requieren factura A', tableIds: ['tbl-4'], tableNumbers: [4] },
 ];
 
 let demoAuditLogsStore: AuditLogEntry[] = [
@@ -1318,7 +1345,12 @@ app.use((req, res, next) => {
           customerEmail: r.customer_email,
           guestsCount: r.guests_count,
           time: r.start_time
-            ? new Date(r.start_time).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })
+            ? new Date(r.start_time).toLocaleTimeString('es-AR', {
+                timeZone: 'America/Argentina/Buenos_Aires',
+                hour: '2-digit',
+                minute: '2-digit',
+                hour12: false,
+              })
             : '',
           startTime: r.start_time,
           endTime: r.end_time,
@@ -2600,7 +2632,12 @@ app.use((req, res, next) => {
           tableId: tblMeta?.[0]?.id || tableIds[0],
           tableNumber: tblMeta?.[0]?.number || 0,
           tableNumbers: (tblMeta || []).map((t) => t.number),
-          time: parsedStart.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
+          time: parsedStart.toLocaleTimeString('es-AR', {
+            timeZone: 'America/Argentina/Buenos_Aires',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          }),
         });
         return;
       } catch (err: any) {
@@ -2673,7 +2710,12 @@ app.use((req, res, next) => {
       customerPhone: customerPhone ? String(customerPhone).trim() : null,
       customerEmail: customerEmail ? String(customerEmail).trim() : null,
       guestsCount: guests,
-      time: parsedStart.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
+      time: parsedStart.toLocaleTimeString('es-AR', {
+        timeZone: 'America/Argentina/Buenos_Aires',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }),
       startTime: parsedStart.toISOString(),
       endTime: new Date(newEndMs).toISOString(),
       durationMinutes: effectiveDur,
@@ -3436,6 +3478,9 @@ app.use((req, res, next) => {
     const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`SOFIA app running on http://0.0.0.0:${PORT} [Auth Mode: ${isLiveSupabaseConfigured ? 'SUPABASE' : 'DEMO'}]`);
+      if (!isLiveSupabaseConfigured && supabaseUrl) {
+        console.warn('⚠️  VITE_SUPABASE_URL/SUPABASE_URL detectado sin SUPABASE_SERVICE_ROLE_KEY en raíz; server.ts inició en Modo DEMO en memoria (sin persistencia en BD).');
+      }
     });
   }
 
